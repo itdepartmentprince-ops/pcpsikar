@@ -1,26 +1,69 @@
 import mysql from "mysql2/promise";
 import { hashPassword } from "../utils/cryptoAuth.js";
 
-const DB_CONFIG = {
-  host: process.env.MYSQL_HOST || "127.0.0.1",
-  port: Number(process.env.MYSQL_PORT || 3306),
-  user: process.env.MYSQL_USER || "root",
-  password: process.env.MYSQL_PASSWORD ?? "",
-  database: process.env.MYSQL_DATABASE || "pcpdb",
-};
+function getDbConfig() {
+  const host = process.env.MYSQL_HOST || process.env.DB_HOST || "127.0.0.1";
+  const port = Number(process.env.MYSQL_PORT || process.env.DB_PORT || 3306);
+  const user = process.env.MYSQL_USER || process.env.DB_USER || "root";
+  const password =
+    process.env.MYSQL_PASSWORD ?? process.env.DB_PASSWORD ?? "";
+  const database =
+    process.env.MYSQL_DATABASE || process.env.DB_NAME || "pcpdb";
+
+  return { host, port, user, password, database };
+}
+
+const DB_CONFIG = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      return getDbConfig()[prop];
+    },
+    ownKeys() {
+      return Object.keys(getDbConfig());
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+      return {
+        enumerable: true,
+        configurable: true,
+        value: getDbConfig()[prop],
+      };
+    },
+  }
+);
 
 function getGlobalStore() {
   if (!globalThis.__pcpMysqlState) {
     globalThis.__pcpMysqlState = {
       pool: null,
       initPromise: null,
+      databaseKey: null,
     };
   }
   return globalThis.__pcpMysqlState;
 }
 
+async function createDatabaseIfMissing(cfg) {
+  const bootstrapConn = await mysql.createConnection({
+    host: cfg.host,
+    port: cfg.port,
+    user: cfg.user,
+    password: cfg.password,
+  });
+
+  try {
+    await bootstrapConn.query(
+      `CREATE DATABASE IF NOT EXISTS \`${cfg.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
+    );
+  } finally {
+    await bootstrapConn.end();
+  }
+}
+
 async function seedInitialData(pool) {
-  const [[{ loginCount }]] = await pool.query("SELECT COUNT(*) AS loginCount FROM `login`");
+  const [[{ loginCount }]] = await pool.query(
+    "SELECT COUNT(*) AS loginCount FROM `login`"
+  );
   if (loginCount === 0) {
     const defaultHash = hashPassword("Admin@123");
     await pool.query(
@@ -29,7 +72,9 @@ async function seedInitialData(pool) {
     );
   }
 
-  const [[{ courseCount }]] = await pool.query("SELECT COUNT(*) AS courseCount FROM `courses`");
+  const [[{ courseCount }]] = await pool.query(
+    "SELECT COUNT(*) AS courseCount FROM `courses`"
+  );
   if (courseCount === 0) {
     await pool.query(
       "INSERT INTO `courses` (`slug`, `title`, `category`, `badge`, `target_exam`, `duration`, `fee_summary`, `campus`, `status`) VALUES ?",
@@ -46,7 +91,9 @@ async function seedInitialData(pool) {
     );
   }
 
-  const [[{ resultCount }]] = await pool.query("SELECT COUNT(*) AS resultCount FROM `results`");
+  const [[{ resultCount }]] = await pool.query(
+    "SELECT COUNT(*) AS resultCount FROM `results`"
+  );
   if (resultCount === 0) {
     await pool.query(
       "INSERT INTO `results` (`student_name`, `exam_name`, `exam_year`, `rank_label`, `score_or_percentile`, `stream`, `campus`, `is_featured`) VALUES ?",
@@ -63,7 +110,9 @@ async function seedInitialData(pool) {
     );
   }
 
-  const [[{ enquiryCount }]] = await pool.query("SELECT COUNT(*) AS enquiryCount FROM `enquiries`");
+  const [[{ enquiryCount }]] = await pool.query(
+    "SELECT COUNT(*) AS enquiryCount FROM `enquiries`"
+  );
   if (enquiryCount === 0) {
     await pool.query(
       "INSERT INTO `enquiries` (`student_name`, `phone`, `email`, `course_interest`, `campus`, `city`, `message`, `status`) VALUES ?",
@@ -80,40 +129,47 @@ async function seedInitialData(pool) {
 }
 
 export async function ensureDatabaseSchema() {
+  const cfg = getDbConfig();
+  const cfgKey = `${cfg.host}:${cfg.port}/${cfg.database}/${cfg.user}`;
   const store = getGlobalStore();
-  if (store.initPromise) {
+
+  if (store.initPromise && store.databaseKey === cfgKey) {
     return store.initPromise;
   }
 
+  if (store.pool && store.databaseKey !== cfgKey) {
+    const oldPool = store.pool;
+    store.pool = null;
+    oldPool.end().catch(() => {});
+  }
+
+  store.databaseKey = cfgKey;
   store.initPromise = (async () => {
-    const bootstrapConn = await mysql.createConnection({
-      host: DB_CONFIG.host,
-      port: DB_CONFIG.port,
-      user: DB_CONFIG.user,
-      password: DB_CONFIG.password,
-      multipleStatements: true,
+    const pool = mysql.createPool({
+      host: cfg.host,
+      port: cfg.port,
+      user: cfg.user,
+      password: cfg.password,
+      database: cfg.database,
+      waitForConnections: true,
+      connectionLimit: 10,
+      queueLimit: 0,
     });
 
     try {
-      await bootstrapConn.query(
-        `CREATE DATABASE IF NOT EXISTS \`${DB_CONFIG.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
-      );
-    } finally {
-      await bootstrapConn.end();
+      await pool.query("SELECT 1");
+    } catch (err) {
+      if (err?.code === "ER_BAD_DB_ERROR") {
+        // Local XAMPP database may not exist yet; create it if permissions allow
+        await createDatabaseIfMissing(cfg);
+        await pool.query("SELECT 1");
+      } else {
+        await pool.end().catch(() => {});
+        throw err;
+      }
     }
 
-    if (!store.pool) {
-      store.pool = mysql.createPool({
-        host: DB_CONFIG.host,
-        port: DB_CONFIG.port,
-        user: DB_CONFIG.user,
-        password: DB_CONFIG.password,
-        database: DB_CONFIG.database,
-        waitForConnections: true,
-        connectionLimit: 10,
-        queueLimit: 0,
-      });
-    }
+    store.pool = pool;
 
     await store.pool.query(`
       CREATE TABLE IF NOT EXISTS \`login\` (
@@ -190,6 +246,7 @@ export async function ensureDatabaseSchema() {
     return store.pool;
   })().catch((err) => {
     store.initPromise = null;
+    store.pool = null;
     throw err;
   });
 
@@ -205,4 +262,4 @@ export async function query(sql, params = []) {
   return pool.query(sql, params);
 }
 
-export { DB_CONFIG };
+export { DB_CONFIG, getDbConfig };

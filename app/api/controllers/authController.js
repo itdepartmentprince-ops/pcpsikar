@@ -49,10 +49,23 @@ export async function login(req, res, next) {
     await loginModel.touchLastLogin(user.id);
     const token = signSessionToken(user);
 
+    const isHttps =
+      req.secure ||
+      String(req.headers["x-forwarded-proto"] || "")
+        .split(",")[0]
+        .trim() === "https";
+    const forceSecure = process.env.FORCE_SECURE_COOKIE;
+    const useSecureCookie =
+      forceSecure === "true"
+        ? true
+        : forceSecure === "false"
+          ? false
+          : isHttps;
+
     res.cookie(SESSION_COOKIE_NAME, token, {
       httpOnly: true,
       sameSite: "lax",
-      secure: process.env.FORCE_SECURE_COOKIE === "true",
+      secure: useSecureCookie,
       path: "/",
       maxAge: TOKEN_TTL_SECONDS * 1000,
     });

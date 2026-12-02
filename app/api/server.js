@@ -1,5 +1,9 @@
+import nextEnv from "@next/env";
 import { ensureDatabaseSchema } from "./config/db.js";
 import { getExpressApp } from "./expressApp.js";
+
+const { loadEnvConfig } = nextEnv;
+loadEnvConfig(process.cwd(), process.env.NODE_ENV !== "production");
 
 const PORT = Number(process.env.API_PORT || 5000);
 
