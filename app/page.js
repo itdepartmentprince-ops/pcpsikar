@@ -32,7 +32,7 @@ export default function Home() {
         <BackToTopButton />
 
         <main className="flex-1">
-          <HeroSection />
+          {/* <HeroSection /> */}
           <HomeSliderSection />
           <StatsBannerSection />
           <CoursesSection />
